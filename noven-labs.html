@@ -205,7 +205,7 @@ textarea:focus,input[type=search]:focus,input[type=password]:focus{border-color:
 var KINDS=[['idea','Idea'],['question','Question'],['claim','Claim'],['experiment','Experiment'],['result','Result'],['note','Note']];
 var STATES=[['raw','Raw'],['framed','Framed'],['testing','Testing'],['kept','Kept'],['dropped','Dropped']];
 var RELS=[['related','Related'],['supports','Supports'],['contradicts','Contradicts']];
-var NOVEN_BUILD_TAG='2026-12-18-A';
+var NOVEN_BUILD_TAG='2026-12-18-B';
 var KEY='noven.labs.v1',THEME_KEY='noven.labs.theme',DAY=864e5;
 
 /* ===== HELPERS ===== */
@@ -305,14 +305,14 @@ window.addEventListener('popstate',function(){
     setTimeout(function(){s.el.remove()},220);
     if(s.prev&&s.prev.focus)try{s.prev.focus()}catch(e){}
     s.res(s.val);
-    paintDetail();paintSettings();render();
+    paintDetail();paintSettings();aiPaint();render();
   }else if(tab!=='home'){tab='home';render()}
 });
 document.addEventListener('keydown',function(e){if(e.key==='Escape')closeSheet()});
 
 /* ===== COLLABORATOR (Gemini, called straight from this device; proposes only, never writes the record) ===== */
 var API='https://generativelanguage.googleapis.com/v1beta/',AI_KEY='noven.labs.ai';
-var AI_MS=+(function(){try{return localStorage.getItem('noven.labs.ai.ms')}catch(e){return 0}})()||35000;
+var AI_MS=+(function(){try{return localStorage.getItem('noven.labs.ai.ms')}catch(e){return 0}})()||60000;
 var PT=['question','assumption','test','contradiction'];
 var PK={question:'question',assumption:'claim',test:'experiment',contradiction:'note'};
 var PL={question:'Question to answer',assumption:'Hidden assumption',test:'Cheapest test',contradiction:'Possible conflict'};
@@ -322,9 +322,11 @@ function aiCfg(){try{return JSON.parse(localStorage.getItem(AI_KEY))||{}}catch(e
 function aiSet(c){try{localStorage.setItem(AI_KEY,JSON.stringify(c));return true}catch(e){toast('Could not save on this device.');return false}}
 function aiErr(e){
   if(e&&e.none)return 'Nothing new to propose right now.';
-  if(e&&e.timeout)return 'Google did not answer in time. Try again.';
+  if(e&&e.nomodel)return 'Choose a model first, in Settings under Collaborator.';
+  if(e&&e.timeout)return 'Google did not answer in time'+(e.model?' ('+e.model+')':'')+'. Try again, or pick a different model.';
   if(e&&e.status){
     var s=e.status,m=String(e.message||'');
+    if(s===429&&m==='resting')return 'Every model is resting after hitting a limit. Wait a minute, then try again.';
     if(s===400&&/api key/i.test(m))return 'Google rejected the key. Check it was pasted whole.';
     if(s===401||s===403)return 'Google refused this key. It may lack permission.';
     if(s===404)return 'That model is not available for this key.';
@@ -336,13 +338,13 @@ function aiErr(e){
   if(e&&e.parse)return 'The reply could not be read. Nothing was changed. Try again.';
   return 'Could not reach Google. Check your connection.';
 }
-async function gj(url,opts,ms){
+async function gj(url,opts,ms,what){
   var ctl=new AbortController(),t=setTimeout(function(){ctl.abort()},ms||AI_MS);
   try{
     var r=await fetch(url,Object.assign({},opts,{signal:ctl.signal})),j=await r.json().catch(function(){return {}});
-    if(!r.ok){var er=new Error((j.error&&j.error.message)||('HTTP '+r.status));er.status=r.status;throw er}
+    if(!r.ok){var er=new Error((j.error&&j.error.message)||('HTTP '+r.status));er.status=r.status;er.model=what;throw er}
     return j;
-  }catch(e){if(e&&e.name==='AbortError'){var te=new Error('timeout');te.timeout=true;throw te}throw e}
+  }catch(e){if(e&&e.name==='AbortError'){var te=new Error('timeout');te.timeout=true;te.model=what;throw te}throw e}
   finally{clearTimeout(t)}
 }
 function usableModel(m){var id=(m.name||'').replace(/^models\//,'');return (m.supportedGenerationMethods||[]).indexOf('generateContent')>-1&&/^gemini/.test(id)&&!/(tts|image|live|embedding|audio|native|computer|robotics|vision|learnlm)/.test(id)}
@@ -350,25 +352,58 @@ function rankModel(id){var v=/gemini-(\d+(?:\.\d+)?)/.exec(id),t=/flash/.test(id
 async function loadModels(key){
   var out=[],tok='';
   for(var n=0;n<4;n++){
-    var j=await gj(API+'models?pageSize=1000'+(tok?'&pageToken='+encodeURIComponent(tok):''),{headers:{'x-goog-api-key':key}},20000);
+    var j=await gj(API+'models?pageSize=1000'+(tok?'&pageToken='+encodeURIComponent(tok):''),{headers:{'x-goog-api-key':key}},25000,'the model list');
     (j.models||[]).forEach(function(m){if(usableModel(m))out.push(m.name.replace(/^models\//,''))});
     tok=j.nextPageToken;if(!tok)break;
   }
   out.sort(function(a,b){var x=rankModel(a),y=rankModel(b);return (y[0]-x[0])||(y[1]-x[1])||b.localeCompare(a)});
-  return out.slice(0,4);
+  return out.slice(0,24);
 }
+async function pingModel(key,id){
+  var t0=Date.now();
+  await gj(API+'models/'+encodeURIComponent(id)+':generateContent',{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},body:JSON.stringify({contents:[{role:'user',parts:[{text:'Reply with the single word ok.'}]}],generationConfig:{maxOutputTokens:256,temperature:0}})},15000,id);
+  return Date.now()-t0;
+}
+/* Auto mode: test the best-ranked models, keep the ones that really respond, best first. */
+async function scanModels(onStep){
+  var c=aiCfg(),pool=[],lastE;
+  onStep('Finding models...');
+  var all=await loadModels(c.key),test=all.slice(0,6);
+  for(var i=0;i<test.length;i++){
+    onStep('Testing '+(i+1)+' of '+test.length+'...');
+    try{pool.push({id:test[i],ms:await pingModel(c.key,test[i])})}catch(e){lastE=e;if(e&&(e.status===400||e.status===401||e.status===403))throw e}
+  }
+  if(!pool.length&&lastE)throw lastE;
+  c=aiCfg();c.models=all;c.pool=pool;c.at=Date.now();c.cool={};aiSet(c);
+  return {all:all.length,tested:test.length,pool:pool};
+}
+var cooling=function(c,id){return ((c.cool&&c.cool[id])||0)>Date.now()};
 async function aiGen(system,user){
-  var c=aiCfg();
-  if(!c.models||!c.models.length||Date.now()-(c.at||0)>6048e5){c.models=await loadModels(c.key);c.at=Date.now();aiSet(c)}
-  if(!c.models.length){var ne=new Error('none');ne.status=404;throw ne}
+  var c=aiCfg(),ids=[];
+  if(c.mode==='fixed'){
+    if(!c.fixed){var fe=new Error('nomodel');fe.nomodel=true;throw fe}
+    ids=[c.fixed];
+  }else{
+    if(c.pool&&c.pool.length)ids=c.pool.map(function(p){return p.id});
+    else{if(!c.models||!c.models.length){c.models=await loadModels(c.key);c.at=Date.now();aiSet(c)}ids=c.models.slice(0,3)}
+    ids=ids.filter(function(id){return !cooling(c,id)});
+    if(c.prefer&&ids.indexOf(c.prefer)>0)ids=[c.prefer].concat(ids.filter(function(x){return x!==c.prefer}));
+    ids=ids.slice(0,3);
+    if(!ids.length){var re=new Error('resting');re.status=429;throw re}
+  }
   var last;
-  for(var i=0;i<Math.min(3,c.models.length);i++){
+  for(var i=0;i<ids.length;i++){
     try{
-      var j=await gj(API+'models/'+encodeURIComponent(c.models[i])+':generateContent',{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':c.key},body:JSON.stringify({systemInstruction:{parts:[{text:system}]},contents:[{role:'user',parts:[{text:user}]}],generationConfig:{temperature:.6,maxOutputTokens:4096,responseMimeType:'application/json'}})});
+      var j=await gj(API+'models/'+encodeURIComponent(ids[i])+':generateContent',{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':c.key},body:JSON.stringify({systemInstruction:{parts:[{text:system}]},contents:[{role:'user',parts:[{text:user}]}],generationConfig:{temperature:.6,maxOutputTokens:4096,responseMimeType:'application/json'}})},AI_MS,ids[i]);
       var cand=j.candidates&&j.candidates[0],txt=((cand&&cand.content&&cand.content.parts)||[]).map(function(p){return p.thought?'':(p.text||'')}).join('');
       if(!txt){var be=new Error('empty');be.blocked=true;throw be}
-      return {text:txt,model:c.models[i]};
-    }catch(e){last=e;if(e&&(e.timeout||e.blocked||!e.status||e.status===400||e.status===401||e.status===403))throw e}
+      return {text:txt,model:ids[i]};
+    }catch(e){
+      last=e;
+      if(e&&e.status===429){var c2=aiCfg();c2.cool=c2.cool||{};c2.cool[ids[i]]=Date.now()+(/PerDay|per day/i.test(String(e.message))?864e5:6e4);aiSet(c2)}
+      var next=e&&(e.status===404||e.status===429||e.status>=500||e.timeout);
+      if(!next||c.mode==='fixed')throw e;
+    }
   }
   throw last;
 }
@@ -435,29 +470,52 @@ function editProp(i,pid){
   editPid=pid;
   sheet('<div class="hd"><h2>Edit before adding</h2><button class="ib" data-a="close" aria-label="Close">'+icon('x')+'</button></div><label class="fl" for="pe">'+PL[p.type]+'</label><textarea id="pe" rows="4">'+esc(p.text)+'</textarea><div class="act"><button class="bt" data-a="close">Cancel</button><button class="bt pr" data-a="pego">Add item</button></div>',{label:'Edit proposal',id:i.id,focus:'#pe'});
 }
+/* ---- collaborator sheet: key, model mode, scan, preferred or fixed model ---- */
 function aiHTML(){
-  var c=aiCfg();
-  return '<div class="hd"><h2>Collaborator</h2><button class="ib" data-a="close" aria-label="Close">'+icon('x')+'</button></div><label class="fl" for="ak">Gemini API key</label><input id="ak" type="password" autocomplete="off" spellcheck="false" autocapitalize="off"><p class="dim">'+(c.key?'Saved, ends in '+esc(c.key.slice(-4))+'. ':'')+'Stored only on this device. Never in backups.</p><button class="bt pr" data-a="aisave">Save key</button><button class="bt" data-a="aitest">Test connection</button><div id="ar"></div>'+(c.key?'<button class="bt dg sm" data-a="aiclear">Remove key</button>':'');
+  var c=aiCfg(),fx=c.mode==='fixed',pool=c.pool||[];
+  var model=fx
+    ?'<div class="gp"><button class="ln" data-a="pickmodel"><span class="gr1">Model</span><span class="dim">'+esc(c.fixed||'Not chosen')+'</span>'+icon('go')+'</button></div><button class="bt" data-a="pingfixed">Test this model</button>'
+    :'<p class="dim">Tests which models respond for your key, uses the best one, and moves to another if one hits a limit.</p><button class="bt" data-a="scan">'+(pool.length?'Rescan models':'Scan models')+'</button>'+
+      (pool.length?'<div class="gp">'+pool.map(function(p){var rest=cooling(c,p.id);return '<button class="ln" data-a="prefer" data-id="'+esc(p.id)+'"><span class="dot '+(rest?'raw':'kept')+'"></span><span class="gr1">'+esc(p.id)+'</span><span class="dim">'+(rest?'Resting':c.prefer===p.id?'Preferred':p.ms+' ms')+'</span></button>'}).join('')+'</div><p class="dim">Tap a model to prefer it. It is tried first, the others are the backup.</p>':'');
+  return '<div class="hd"><h2>Collaborator</h2><button class="ib" data-a="close" aria-label="Close">'+icon('x')+'</button></div><label class="fl" for="ak">Gemini API key</label><input id="ak" type="password" autocomplete="off" spellcheck="false" autocapitalize="off"><p class="dim">'+(c.key?'Saved, ends in '+esc(c.key.slice(-4))+'. ':'')+'Stored only on this device. Never in backups.</p><button class="bt pr" data-a="aisave">Save key</button>'+
+    '<div class="fl">Model</div><div class="sg" role="group" aria-label="Model mode">'+chips([['auto','Auto'],['fixed','Fixed']],fx?'fixed':'auto','mmode')+'</div>'+model+'<div id="ar"></div>'+(c.key?'<button class="bt dg sm" data-a="aiclear">Remove key</button>':'');
 }
 function aiSheet(){sheet(aiHTML(),{label:'Collaborator',k:'ai'})}
 function aiPaint(){var s=sheets[sheets.length-1];if(s&&s.k==='ai')$('.pn',s.el).innerHTML=aiHTML()}
+function arSet(h){var o=$('#ar');if(o)o.innerHTML=h}
+var arErr=function(e){return '<p class="err" role="alert">'+esc(aiErr(e))+'</p>'};
+var arBusy=function(t){return '<p class="dim"><span class="dot testing"></span> '+esc(t)+'</p>'};
 function saveKey(){
   var inp=$('#ak'),v=(inp?inp.value:'').trim().replace(/^["']+|["']+$/g,'');
   if(!/^\S{20,300}$/.test(v)){toast('That does not look like a key. Check it was pasted whole, with no spaces.');return false}
-  if(!aiSet({key:v,models:[],at:0}))return false;
+  var old=aiCfg();
+  if(!aiSet({key:v,mode:old.mode==='fixed'?'fixed':'auto',fixed:old.fixed||'',models:[],pool:[],cool:{},at:0}))return false;
   aiPaint();toast('Key saved');return true;
 }
-async function aiTest(){
+async function aiScan(){
   var inp=$('#ak');if(inp&&inp.value.trim()&&!saveKey())return;
-  var c=aiCfg(),out=$('#ar');if(!c.key){toast('Add a key first.');return}
-  out.innerHTML='<p class="dim"><span class="dot testing"></span> Testing</p>';
-  var t0=Date.now(),html;
+  if(!aiCfg().key){toast('Add a key first.');return}
   try{
-    c.models=await loadModels(c.key);c.at=Date.now();aiSet(c);
-    var r=await aiGen('Reply with the JSON {"ok":true}.','ping');
-    html='<p class="okk">Working. Answered by '+esc(r.model)+' in '+((Date.now()-t0)/1000).toFixed(1)+' s. '+c.models.length+' models available.</p>';
-  }catch(e){html='<p class="err">'+esc(aiErr(e))+'</p>'}
-  var o2=$('#ar');if(o2)o2.innerHTML=html;
+    var r=await scanModels(function(t){arSet(arBusy(t))});
+    aiPaint();arSet('<p class="okk">Ready. '+r.pool.length+' of '+r.tested+' models responded.</p>');
+  }catch(e){arSet(arErr(e))}
+}
+async function aiPing(){
+  var c=aiCfg();if(!c.key){toast('Add a key first.');return}
+  if(!c.fixed){toast('Choose a model first.');return}
+  arSet(arBusy('Testing '+c.fixed+'...'));
+  try{var ms=await pingModel(c.key,c.fixed);arSet('<p class="okk">Working. '+esc(c.fixed)+' responded in '+ms+' ms.</p>')}
+  catch(e){arSet(arErr(e))}
+}
+async function modelSheet(){
+  var c=aiCfg();if(!c.key){toast('Add a key first.');return}
+  if(!c.models||!c.models.length){
+    arSet(arBusy('Finding models...'));
+    try{c.models=await loadModels(c.key);c.at=Date.now();aiSet(c)}catch(e){arSet(arErr(e));return}
+    arSet('');
+  }
+  if(!c.models.length){toast('No Gemini models were found for this key.');return}
+  sheet('<div class="hd"><h2>Choose a model</h2><button class="ib" data-a="close" aria-label="Close">'+icon('x')+'</button></div><div class="gp">'+c.models.map(function(id){return '<button class="ln" data-a="setmodel" data-v="'+esc(id)+'"><span class="gr1">'+esc(id)+'</span>'+(c.fixed===id?icon('check'):'')+'</button>'}).join('')+'</div>',{label:'Choose a model'});
 }
 function clearKey(){
   ask('Remove the key?','Expand stops working until you add a key again.','Remove','Keep it',true).then(function(ok){if(ok){try{localStorage.removeItem(AI_KEY)}catch(e){}aiPaint();toast('Key removed')}});
@@ -559,7 +617,7 @@ function applyTheme(){
 }
 function setTheme(p){try{localStorage.setItem(THEME_KEY,p)}catch(e){}applyTheme()}
 function settingsHTML(){
-  return '<div class="hd"><h2>Settings</h2><button class="ib" data-a="close" aria-label="Close">'+icon('x')+'</button></div><div class="fl">Theme</div><div class="sg" role="group" aria-label="Theme">'+chips([['auto','Auto'],['dark','Dark'],['light','Light']],themePref(),'theme')+'</div><div class="fl">Collaborator</div><div class="gp"><button class="ln" data-a="ai"><span class="gr1">Gemini key</span><span class="dim">'+(aiCfg().key?'Saved':'Not set')+'</span>'+icon('go')+'</button></div><div class="fl">Backup</div><div class="gp"><button class="ln" data-a="export"><span class="gr1">Export backup</span>'+icon('down')+'</button><button class="ln" data-a="import"><span class="gr1">Import backup</span>'+icon('up')+'</button></div><input id="imp" type="file" accept="application/json,.json" hidden><p class="dim" style="margin-top:18px">Noven Labs 0.3, build '+NOVEN_BUILD_TAG+'. Everything is stored on this device only.</p>';
+  return '<div class="hd"><h2>Settings</h2><button class="ib" data-a="close" aria-label="Close">'+icon('x')+'</button></div><div class="fl">Theme</div><div class="sg" role="group" aria-label="Theme">'+chips([['auto','Auto'],['dark','Dark'],['light','Light']],themePref(),'theme')+'</div><div class="fl">Collaborator</div><div class="gp"><button class="ln" data-a="ai"><span class="gr1">Gemini key and model</span><span class="dim">'+(aiCfg().key?'Saved':'Not set')+'</span>'+icon('go')+'</button></div><div class="fl">Backup</div><div class="gp"><button class="ln" data-a="export"><span class="gr1">Export backup</span>'+icon('down')+'</button><button class="ln" data-a="import"><span class="gr1">Import backup</span>'+icon('up')+'</button></div><div class="fl">About</div><div class="gp"><div class="ln"><span class="gr1">Build</span><span class="dim">'+NOVEN_BUILD_TAG+'</span></div><button class="ln" data-a="upcheck"><span class="gr1">Check for updates</span>'+icon('go')+'</button></div><input id="imp" type="file" accept="application/json,.json" hidden><p class="dim" style="margin-top:18px">Noven Labs 0.3. Everything is stored on this device only.</p>';
 }
 function settings(){sheet(settingsHTML(),{label:'Settings',k:'set'})}
 function paintSettings(){var s=sheets[sheets.length-1];if(s&&s.k==='set')$('.pn',s.el).innerHTML=settingsHTML()}
@@ -620,7 +678,16 @@ document.addEventListener('click',function(e){
   else if(a==='pbin'&&cur){binProp(cur,id);paintCollab(cur.id)}
   else if(a==='ai')aiSheet();
   else if(a==='aisave')saveKey();
-  else if(a==='aitest')aiTest();
+  else if(a==='scan')aiScan();
+  else if(a==='mmode'){var c0=aiCfg();c0.mode=v==='fixed'?'fixed':'auto';aiSet(c0);aiPaint()}
+  else if(a==='pingfixed')aiPing();
+  else if(a==='pickmodel')modelSheet();
+  else if(a==='setmodel'){var c1=aiCfg();c1.fixed=v;c1.mode='fixed';aiSet(c1);closeSheet()}
+  else if(a==='prefer'){var c3=aiCfg();c3.prefer=c3.prefer===id?'':id;aiSet(c3);aiPaint()}
+  else if(a==='upcheck'){
+    if(!('serviceWorker' in navigator)||!navigator.serviceWorker.controller){toast('Updates are checked once the app is installed and online.');return}
+    navigator.serviceWorker.controller.postMessage({type:'noven-check',manual:true});toast('Checking...');
+  }
   else if(a==='aiclear')clearKey();
   else if(a==='reload')location.reload();
   else if(a==='copy')copyBrief();
@@ -648,7 +715,12 @@ history.replaceState({nl:'h'},'');
 render();
 if(loadNote)toast(loadNote);
 if('serviceWorker' in navigator&&/^https?:$/.test(location.protocol)){
-  navigator.serviceWorker.addEventListener('message',function(e){if(e.data&&e.data.type==='noven-update-ready')showUpdate()});
+  navigator.serviceWorker.addEventListener('message',function(e){
+    var d=e.data||{};
+    if(d.type==='noven-update-ready')showUpdate();
+    else if(d.manual&&d.type==='noven-current')toast('You are on the latest build.');
+    else if(d.manual&&d.type==='noven-check-failed')toast('Could not check. Are you online?');
+  });
   /* updateViaCache none: the browser always rechecks sw.js itself; on return to the front the worker is asked to check the shell */
   navigator.serviceWorker.register('sw.js',{updateViaCache:'none'}).then(function(reg){
     var last=0;

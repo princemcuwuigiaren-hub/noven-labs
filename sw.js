@@ -65,17 +65,19 @@ self.addEventListener('activate', (event) => {
 // bytes differ from the saved copy, save it and announce that a newer build is ready.
 self.addEventListener('message', (event) => {
   if (!event.data || event.data.type !== 'noven-check') return;
+  const manual = !!event.data.manual;
+  const tell = async (type) => (await self.clients.matchAll({ type: 'window', includeUncontrolled: true })).forEach((c) => c.postMessage({ type, manual }));
   event.waitUntil((async () => {
     try {
       const cache = await caches.open(CACHE);
       const fresh = await fetch(shellUrl(), { cache: 'no-cache' });
-      if (!fresh.ok || !(await looksLikeShell(fresh))) return;
+      if (!fresh.ok || !(await looksLikeShell(fresh))) return tell('noven-check-failed');
       const old = await cache.match(shellUrl());
       let changed = false;
       if (old) { const [a, b] = await Promise.all([signature(old), signature(fresh)]); changed = !!a && !!b && a !== b; }
       await cache.put(shellUrl(), fresh.clone());
-      if (changed) await notifyUpdateReady();
-    } catch (e) { /* offline or failed: nothing to announce */ }
+      return tell(changed ? 'noven-update-ready' : 'noven-current');
+    } catch (e) { return tell('noven-check-failed'); }
   })());
 });
 
